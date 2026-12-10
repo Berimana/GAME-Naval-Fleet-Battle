@@ -45,6 +45,8 @@ public class SetupPanel extends JPanel {
     private final JComboBox<Flag> flag1 = new JComboBox<>(Flag.values());
     private final JComboBox<Flag> flag2 = new JComboBox<>(Flag.values());
     private final JCheckBox extraShot = new JCheckBox("Bonus shot after every hit");
+    private final JCheckBox movingFleets = new JCheckBox("Moving fleets (ships sail every round)", true);
+    private final JCheckBox shipsMayTouch = new JCheckBox("Ships may touch", false);
     private final JButton startButton = new JButton("Deploy fleets →");
     private String rememberedFriendName = "Friend";
 
@@ -77,11 +79,18 @@ public class SetupPanel extends JPanel {
 
         gc.gridx = 0; gc.gridy = 2; gc.gridwidth = 2;
         JPanel rules = titled("Rules", new JPanel(new FlowLayout(FlowLayout.LEFT)));
+        rules.add(movingFleets);
         rules.add(extraShot);
-        rules.add(new JLabel("   Fleet: 1× Carrier (5) • 2× Battleship (4) • 2× Cruiser (3)"));
+        rules.add(shipsMayTouch);
+        shipsMayTouch.setToolTipText("Off (classic): ships need one cell of water around them. On: side by side is allowed.");
+        movingFleets.setToolTipText("<html>After both commanders fire, every ship afloat sails one cell along its lane.<br>"
+                + "Bigger ships have right of way; equal ships that meet both turn around.</html>");
         form.add(rules, gc);
+        gc.gridy = 3;
+        form.add(new JLabel("Fleet: 1× Carrier (5) • 2× Battleship (4) • 2× Cruiser (3)",
+                javax.swing.SwingConstants.CENTER), gc);
 
-        gc.gridy = 3; gc.fill = GridBagConstraints.NONE; gc.anchor = GridBagConstraints.CENTER;
+        gc.gridy = 4; gc.fill = GridBagConstraints.NONE; gc.anchor = GridBagConstraints.CENTER;
         startButton.setFont(Theme.HEADER_FONT);
         startButton.setPreferredSize(new Dimension(260, 48));
         form.add(startButton, gc);
@@ -152,6 +161,8 @@ public class SetupPanel extends JPanel {
     public Flag getFlag1() { return (Flag) flag1.getSelectedItem(); }
     public Flag getFlag2() { return (Flag) flag2.getSelectedItem(); }
     public boolean isExtraShot() { return extraShot.isSelected(); }
+    public boolean isMovingFleets() { return movingFleets.isSelected(); }
+    public boolean isShipsMayTouch() { return shipsMayTouch.isSelected(); }
 
     public void setName1(String n) { name1.setText(n); }
     public void setFlag1(Flag f) { flag1.setSelectedItem(f); }

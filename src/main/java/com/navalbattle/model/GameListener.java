@@ -9,5 +9,7 @@ package com.navalbattle.model;
 public interface GameListener {
     default void shotFired(Player shooter, Player target, ShotOutcome outcome) { }
     default void turnChanged(Player current) { }
+    /** Both fleets just sailed one cell (moving-fleets mode, once per round). */
+    default void fleetsMoved(int round) { }
     default void gameOver(Player winner, Player loser) { }
 }

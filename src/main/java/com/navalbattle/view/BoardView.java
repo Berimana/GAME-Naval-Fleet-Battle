@@ -7,6 +7,8 @@ import com.navalbattle.model.Player;
 import com.navalbattle.model.Ship;
 import com.navalbattle.model.ShipType;
 import com.navalbattle.model.ShotOutcome;
+import com.navalbattle.model.ShotRecord;
+import com.navalbattle.model.ShotResult;
 
 import javax.swing.JComponent;
 import javax.swing.SwingUtilities;
@@ -26,9 +28,11 @@ import java.awt.event.MouseEvent;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
+import java.awt.geom.Point2D;
 import java.awt.geom.Rectangle2D;
 import java.awt.geom.RoundRectangle2D;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -37,24 +41,37 @@ import java.util.Map;
  * This is pure VIEW: it reads the {@link Board} to draw it, and reports mouse clicks
  * to whoever listens (the controller). It never changes the board itself.
  * <p>
+ * Animation idea: the MODEL moves ships in whole cells ("teleport" from B3 to B4).
+ * The VIEW remembers where it last drew each ship and glides it towards the new cell a
+ * little every frame. This separation (logical position vs displayed position) is how
+ * almost every game animates.
+ * <p>
  * LEARNING NOTES:
  * <ul>
  *   <li>Override {@code paintComponent}, never {@code paint}, for custom drawing.</li>
  *   <li>{@link javax.swing.Timer} fires on the Event Dispatch Thread: safe for Swing animation.</li>
- *   <li>{@code Graphics2D.create()} gives a copy you can change (transform, alpha) and dispose.</li>
+ *   <li>Frame-rate independent motion: distance = speed × elapsed time ({@link System#nanoTime()}).</li>
  * </ul>
  */
 public class BoardView extends JComponent {
 
     /** Callback interface for the controller. */
     public interface CellListener {
+        /** A mouse button went down on a cell. */
         void cellClicked(Coordinate cell, boolean secondaryButton);
+        /** The pointer moved over a cell (also while dragging). */
         default void cellHovered(Coordinate cell) { }
+        /** The left button was released (end of a drag). {@code cell} is null outside the grid. */
+        default void cellReleased(Coordinate cell) { }
+        /** The mouse wheel turned. */
+        default void wheelTurned(int notches) { }
     }
 
     private static final int MARGIN = 26;
     private static final long SINK_ANIMATION_MS = 2200;
     private static final long IMPACT_ANIMATION_MS = 650;
+    /** Gliding speed of the ships, in cells per second. */
+    private static final double SAIL_SPEED = 1.4;
 
     private Board board;
     private Player.Camo camo = Player.Camo.WOODLAND_GREEN;
@@ -64,17 +81,22 @@ public class BoardView extends JComponent {
 
     private Coordinate hover;
     private ShipType previewType;
+    private Coordinate previewAnchor;
     private Orientation previewOrientation;
+    private int previewDirection = 1;
     private boolean previewValid;
 
     private final Map<Ship, Long> sinkStart = new IdentityHashMap<>();
+    /** Where each ship's bow is DRAWN (row, col as decimals), gliding towards its real cell. */
+    private final Map<Ship, Point2D.Double> shownBow = new IdentityHashMap<>();
     private Coordinate lastImpact;
     private boolean lastImpactWasHit;
     private long lastImpactTime;
+    private long lastFrameNanos = System.nanoTime();
 
     private CellListener listener;
     private final long startTime = System.currentTimeMillis();
-    private final Timer animationTimer = new Timer(40, e -> repaint());
+    private final Timer animationTimer = new Timer(33, e -> repaint());
 
     public BoardView() {
         setPreferredSize(new Dimension(420, 420));
@@ -92,6 +114,11 @@ public class BoardView extends JComponent {
             }
 
             @Override
+            public void mouseDragged(MouseEvent e) {
+                mouseMoved(e); // a drag is a move with a button held down
+            }
+
+            @Override
             public void mouseExited(MouseEvent e) {
                 hover = null;
             }
@@ -103,9 +130,25 @@ public class BoardView extends JComponent {
                     listener.cellClicked(c != null ? c : hover, SwingUtilities.isRightMouseButton(e));
                 }
             }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                if (interactive && listener != null && SwingUtilities.isLeftMouseButton(e)) {
+                    listener.cellReleased(toCell(e.getX(), e.getY()));
+                }
+            }
+
+            // LEARNING NOTE: MouseAdapter also implements MouseWheelListener.
+            @Override
+            public void mouseWheelMoved(java.awt.event.MouseWheelEvent e) {
+                if (interactive && listener != null) {
+                    listener.wheelTurned(e.getWheelRotation());
+                }
+            }
         };
         addMouseListener(mouse);
         addMouseMotionListener(mouse);
+        addMouseWheelListener(mouse);
     }
 
     // ----------------------------------------------------------- lifecycle: only animate while visible
@@ -129,7 +172,7 @@ public class BoardView extends JComponent {
         this.camo = camo;
         this.showAllShips = showAllShips;
         sinkStart.clear();
-        // ships already sunk (e.g. when switching perspective) are drawn fully sunk
+        shownBow.clear(); // new perspective: ships appear directly at their real position
         if (board != null) {
             board.getFleet().stream().filter(Ship::isSunk).forEach(s -> sinkStart.put(s, 0L));
         }
@@ -147,10 +190,18 @@ public class BoardView extends JComponent {
     public void setOverlayMessage(String message) { this.overlayMessage = message; repaint(); }
     public Coordinate getHover() { return hover; }
 
-    public void setPlacementPreview(ShipType type, Orientation orientation, boolean valid) {
+    /**
+     * Shows the ship in hand as a see-through "ghost" at {@code anchor} (its top/left cell),
+     * on green cells if it fits there, red if not. Pass a null type to hide it.
+     */
+    public void setPlacementPreview(ShipType type, Coordinate anchor, Orientation orientation,
+                                    int direction, boolean valid) {
         this.previewType = type;
+        this.previewAnchor = anchor;
         this.previewOrientation = orientation;
+        this.previewDirection = direction;
         this.previewValid = valid;
+        repaint();
     }
 
     /** Starts the impact / sinking animations for a shot that landed on this board. */
@@ -181,6 +232,11 @@ public class BoardView extends JComponent {
         return new Rectangle2D.Double(MARGIN + c.col() * cell, MARGIN + c.row() * cell, cell, cell);
     }
 
+    /** Pixel centre of a (possibly fractional) grid position. */
+    private static Point2D.Double centreOf(double row, double col, double cell) {
+        return new Point2D.Double(MARGIN + (col + 0.5) * cell, MARGIN + (row + 0.5) * cell);
+    }
+
     // ----------------------------------------------------------- painting
 
     @Override
@@ -191,12 +247,15 @@ public class BoardView extends JComponent {
         double cell = cellSize();
         double size = cell * Board.SIZE;
         double t = (System.currentTimeMillis() - startTime) / 1000.0;
+        long now = System.nanoTime();
+        double dt = Math.min(0.1, (now - lastFrameNanos) / 1e9);
+        lastFrameNanos = now;
 
         paintWater(g, cell, size, t);
         paintLabels(g, cell);
         if (board != null) {
-            paintShips(g, cell, t);
-            paintShots(g, cell, t);
+            paintShotMarkers(g, cell, t);
+            paintShips(g, cell, t, dt);
         }
         paintImpact(g, cell);
         paintHoverAndPreview(g, cell);
@@ -247,119 +306,183 @@ public class BoardView extends JComponent {
         }
     }
 
-    private void paintShips(Graphics2D g, double cell, double t) {
-        long now = System.currentTimeMillis();
+    // ----------------------------------------------------------- ships
+
+    private void paintShips(Graphics2D g, double cell, double t, double dt) {
+        long nowMs = System.currentTimeMillis();
         for (Ship ship : board.getFleet()) {
+            Point2D.Double pos = glide(ship, dt);
             if (!showAllShips && !ship.isSunk()) {
-                continue; // fog of war: enemy ships stay hidden until sunk
+                // fog of war: the hull stays hidden, but flames can be seen at sea
+                paintDamage(g, ship, pos, cell, t);
+                continue;
             }
             double sinkProgress = 0;
             if (ship.isSunk()) {
                 long start = sinkStart.getOrDefault(ship, 0L);
-                sinkProgress = start == 0 ? 1 : Math.min(1, (now - start) / (double) SINK_ANIMATION_MS);
+                sinkProgress = start == 0 ? 1 : Math.min(1, (nowMs - start) / (double) SINK_ANIMATION_MS);
             }
-            paintHull(g, ship, cell, sinkProgress);
+            boolean sailing = !ship.isSunk() && pos.distance(ship.getBow().row(), ship.getBow().col()) > 0.01;
+            if (!ship.isSunk()) {
+                paintWake(g, ship, pos, cell, t, sailing);
+            }
+            paintHull(g, ship, pos, cell, t, sinkProgress);
+            paintDamage(g, ship, pos, cell, t);
         }
     }
 
-    private void paintHull(Graphics2D g, Ship ship, double cell, double sinkProgress) {
-        Coordinate bow = ship.getBow();
-        Coordinate stern = ship.getCells().get(ship.getCells().size() - 1);
-        Rectangle2D a = cellRect(bow, cell);
-        Rectangle2D b = cellRect(stern, cell);
-        double inset = cell * 0.12;
-        double x = a.getX() + inset;
-        double y = a.getY() + inset;
-        double w = b.getMaxX() - a.getX() - 2 * inset;
-        double h = b.getMaxY() - a.getY() - 2 * inset;
+    /** Moves the displayed position towards the real one at SAIL_SPEED cells per second. */
+    private Point2D.Double glide(Ship ship, double dt) {
+        Coordinate target = ship.getBow();
+        Point2D.Double pos = shownBow.computeIfAbsent(ship, s -> new Point2D.Double(target.row(), target.col()));
+        double dx = target.row() - pos.x;
+        double dy = target.col() - pos.y;
+        double dist = Math.hypot(dx, dy);
+        double stepLen = SAIL_SPEED * dt;
+        if (dist <= stepLen || dist > 3) { // arrived (or a big jump, e.g. after Undo): snap
+            pos.x = target.row();
+            pos.y = target.col();
+        } else {
+            pos.x += dx / dist * stepLen;
+            pos.y += dy / dist * stepLen;
+        }
+        return pos;
+    }
+
+    private void paintHull(Graphics2D g, Ship ship, Point2D.Double pos, double cell, double t, double sinkProgress) {
+        int len = ship.getType().length();
         boolean horizontal = ship.getOrientation() == Orientation.HORIZONTAL;
+        double midRow = pos.x + (horizontal ? 0 : (len - 1) / 2.0);
+        double midCol = pos.y + (horizontal ? (len - 1) / 2.0 : 0);
+        Point2D.Double c = centreOf(midRow, midCol, cell);
 
+        // a gentle roll on the waves, perpendicular to the ship's axis
+        double sway = ship.isSunk() ? 0 : Math.sin(t * 1.7 + len) * cell * 0.03;
+        double cx = c.x + (horizontal ? 0 : sway);
+        double cy = c.y + (horizontal ? sway : 0) + sinkProgress * cell * 0.10;
+
+        double length = (len - 0.12) * cell * (1 - 0.06 * sinkProgress);
+        double width = cell * 0.86;
+        float alpha = (float) (1 - 0.45 * sinkProgress);
+        boolean drawn = ShipSprites.draw(g, ship.getType(), camo, ship.isSunk(), cx, cy, length, width,
+                ship.getOrientation(), ship.getDirection(), alpha);
+        if (!drawn) {
+            paintVectorHull(g, ship, cx, cy, length, width * 0.8, alpha, sinkProgress);
+        }
+    }
+
+    /** White foam behind the stern; stronger while the ship is sailing. */
+    private void paintWake(Graphics2D g, Ship ship, Point2D.Double pos, double cell, double t, boolean sailing) {
+        int len = ship.getType().length();
+        boolean horizontal = ship.getOrientation() == Orientation.HORIZONTAL;
+        int dir = ship.getDirection();
+        // the stern is the end opposite to the travel direction
+        double sternRow = horizontal ? pos.x : (dir > 0 ? pos.x : pos.x + len - 1);
+        double sternCol = horizontal ? (dir > 0 ? pos.y : pos.y + len - 1) : pos.y;
+        Point2D.Double s = centreOf(sternRow, sternCol, cell);
+        double back = -dir * cell * 0.5;          // from the stern, pointing backwards
+        double ax = horizontal ? s.x + back : s.x;
+        double ay = horizontal ? s.y : s.y + back;
         Graphics2D g2 = (Graphics2D) g.create();
-        // sinking: the hull fades, drifts down and tilts a little
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, (float) (1 - 0.55 * sinkProgress)));
-        g2.translate(0, sinkProgress * cell * 0.12);
-        g2.rotate(Math.toRadians(4 * sinkProgress), x + w / 2, y + h / 2);
+        int baseAlpha = sailing ? 170 : 70;
+        for (int i = 0; i < 3; i++) {
+            double k = (i + ((t * 2) % 1.0)) / 3.0; // foam puffs drifting away
+            double d = k * cell * (sailing ? 0.9 : 0.45);
+            double spread = cell * (0.12 + k * 0.3);
+            double r = cell * (0.08 + 0.06 * (1 - k));
+            g2.setColor(new Color(255, 255, 255, (int) (baseAlpha * (1 - k))));
+            double bx = horizontal ? ax - dir * d : ax;
+            double by = horizontal ? ay : ay - dir * d;
+            if (horizontal) {
+                g2.fill(new Ellipse2D.Double(bx - r, by - spread - r, 2 * r, 2 * r));
+                g2.fill(new Ellipse2D.Double(bx - r, by + spread - r, 2 * r, 2 * r));
+            } else {
+                g2.fill(new Ellipse2D.Double(bx - spread - r, by - r, 2 * r, 2 * r));
+                g2.fill(new Ellipse2D.Double(bx + spread - r, by - r, 2 * r, 2 * r));
+            }
+        }
+        g2.dispose();
+    }
 
-        Path2D hull = hullShape(x, y, w, h, horizontal);
+    /** Flames on every damaged unit; they sail with the ship. Wrecks also smoke. */
+    private void paintDamage(Graphics2D g, Ship ship, Point2D.Double pos, double cell, double t) {
+        boolean horizontal = ship.getOrientation() == Orientation.HORIZONTAL;
+        for (int i = 0; i < ship.getType().length(); i++) {
+            if (!ship.isUnitHit(i)) continue;
+            Point2D.Double c = centreOf(pos.x + (horizontal ? 0 : i), pos.y + (horizontal ? i : 0), cell);
+            int seed = System.identityHashCode(ship) % 97 + i * 7;
+            if (ship.isSunk()) {
+                Theme.paintSmoke(g, c.x, c.y, cell, t, seed);
+            }
+            Theme.paintFlame(g, c.x, c.y, cell, t, seed, 1f);
+        }
+    }
+
+    /** Fallback when no picture is available: the hull drawn with shapes and the camo texture. */
+    private void paintVectorHull(Graphics2D g, Ship ship, double cx, double cy, double length, double width,
+                                 float alpha, double sinkProgress) {
+        boolean horizontal = ship.getOrientation() == Orientation.HORIZONTAL;
+        Graphics2D g2 = (Graphics2D) g.create();
+        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
+        g2.translate(cx, cy);
+        // draw it horizontal with the bow on the right, then rotate like the pictures
+        g2.rotate(horizontal ? (ship.getDirection() > 0 ? 0 : Math.PI)
+                : (ship.getDirection() > 0 ? Math.PI / 2 : -Math.PI / 2));
+        double x = -length / 2;
+        double y = -width / 2;
+        Path2D hull = new Path2D.Double();
+        hull.moveTo(x + length, 0);
+        hull.lineTo(x + length - width * 0.9, y);
+        hull.lineTo(x + width / 2, y);
+        hull.quadTo(x, y, x, 0);
+        hull.quadTo(x, -y, x + width / 2, -y);
+        hull.lineTo(x + length - width * 0.9, -y);
+        hull.closePath();
         g2.setPaint(Theme.camo(camo));
         g2.fill(hull);
-
-        // deck details: bridge + gun turrets
         Color[] palette = Theme.camoPalette(camo);
         g2.setColor(palette[palette.length - 1].darker());
-        double bridgeLen = cell * 0.7;
-        if (horizontal) {
-            g2.fill(new RoundRectangle2D.Double(x + w * 0.55, y + h * 0.28, bridgeLen, h * 0.44, 4, 4));
-        } else {
-            g2.fill(new RoundRectangle2D.Double(x + w * 0.28, y + h * 0.55, w * 0.44, bridgeLen, 4, 4));
-        }
-        g2.setColor(new Color(30, 30, 30, 170));
-        for (int i = 1; i < ship.getCells().size() - 1; i += 2) {
-            Rectangle2D r = cellRect(ship.getCells().get(i), cell);
-            double d = cell * 0.22;
-            g2.fill(new Ellipse2D.Double(r.getCenterX() - d / 2, r.getCenterY() - d / 2, d, d));
-        }
-
+        g2.fill(new RoundRectangle2D.Double(-width * 0.6, y * 0.45, width * 1.2, width * 0.45, 4, 4));
         g2.setColor(new Color(20, 20, 20, 200));
         g2.setStroke(new BasicStroke(1.6f));
         g2.draw(hull);
-
-        if (sinkProgress > 0) { // charred
+        if (sinkProgress > 0) {
             g2.setColor(new Color(10, 10, 10, (int) (140 * sinkProgress)));
             g2.fill(hull);
         }
         g2.dispose();
     }
 
-    /** Hull with a pointed bow and a rounded stern. */
-    private static Path2D hullShape(double x, double y, double w, double h, boolean horizontal) {
-        Path2D p = new Path2D.Double();
-        if (horizontal) {
-            double tip = h * 0.9;
-            p.moveTo(x, y + h / 2);
-            p.lineTo(x + tip, y);
-            p.lineTo(x + w - h / 2, y);
-            p.quadTo(x + w, y, x + w, y + h / 2);
-            p.quadTo(x + w, y + h, x + w - h / 2, y + h);
-            p.lineTo(x + tip, y + h);
-        } else {
-            double tip = w * 0.9;
-            p.moveTo(x + w / 2, y);
-            p.lineTo(x + w, y + tip);
-            p.lineTo(x + w, y + h - w / 2);
-            p.quadTo(x + w, y + h, x + w / 2, y + h);
-            p.quadTo(x, y + h, x, y + h - w / 2);
-            p.lineTo(x, y + tip);
-        }
-        p.closePath();
-        return p;
-    }
+    // ----------------------------------------------------------- shots
 
-    private void paintShots(Graphics2D g, double cell, double t) {
-        for (int r = 0; r < Board.SIZE; r++) {
-            for (int c = 0; c < Board.SIZE; c++) {
-                Coordinate co = new Coordinate(r, c);
-                if (!board.isTargeted(co)) {
-                    continue;
-                }
-                Rectangle2D rect = cellRect(co, cell);
-                Ship ship = board.shipAt(co);
-                int seed = r * 17 + c * 7;
-                if (ship == null) {
-                    paintMiss(g, rect);
-                } else {
-                    // a burning hit; sunk ships get smoke too
-                    if (!showAllShips && !ship.isSunk()) {
-                        g.setColor(new Color(60, 40, 30, 180)); // debris on the water
-                        g.fill(new Ellipse2D.Double(rect.getCenterX() - cell * 0.3, rect.getCenterY() - cell * 0.12,
-                                cell * 0.6, cell * 0.3));
-                    }
-                    if (ship.isSunk()) {
-                        Theme.paintSmoke(g, rect.getCenterX(), rect.getCenterY(), cell, t, seed);
-                    }
-                    Theme.paintFlame(g, rect.getCenterX(), rect.getCenterY(), cell, t, seed, 1f);
-                }
+    /**
+     * Splash rings for misses and burning debris for hits, drawn where the shells landed.
+     * With moving fleets, old markers fade: they no longer say where the ships are.
+     */
+    private void paintShotMarkers(Graphics2D g, double cell, double t) {
+        // keep only the most recent shot per cell (LinkedHashMap keeps insertion order)
+        Map<Coordinate, ShotRecord> latest = new LinkedHashMap<>();
+        for (ShotRecord r : board.getShotLog()) {
+            latest.put(r.cell(), r);
+        }
+        for (ShotRecord r : latest.values()) {
+            int age = board.getRound() - r.round();
+            float alpha = board.isMovingFleet() ? (float) Math.max(0.22, 1 - age * 0.3) : 1f;
+            Rectangle2D rect = cellRect(r.cell(), cell);
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
+            if (r.result() == ShotResult.MISS) {
+                paintMiss(g2, rect);
+            } else if (!showAllShips && r.ship() != null && !r.ship().isSunk()) {
+                // hidden enemy ship: debris where our shell struck (the flames sail on with the ship)
+                g2.setColor(new Color(60, 40, 30, 170));
+                g2.fill(new Ellipse2D.Double(rect.getCenterX() - cell * 0.3, rect.getCenterY() - cell * 0.12,
+                        cell * 0.6, cell * 0.3));
+                g2.setColor(new Color(40, 30, 25, 170));
+                g2.fill(new Ellipse2D.Double(rect.getCenterX() - cell * 0.1, rect.getCenterY() + cell * 0.12,
+                        cell * 0.16, cell * 0.1));
             }
+            g2.dispose();
         }
     }
 
@@ -397,16 +520,28 @@ public class BoardView extends JComponent {
             return;
         }
         if (previewType != null) {
-            Ship ghost = new Ship(previewType, hover, previewOrientation);
-            g.setColor(previewValid ? new Color(60, 220, 90, 120) : new Color(230, 50, 40, 120));
+            if (previewAnchor == null) {
+                return;
+            }
+            Ship ghost = new Ship(previewType, previewAnchor, previewOrientation);
+            g.setColor(previewValid ? new Color(60, 220, 90, 110) : new Color(230, 50, 40, 120));
             for (Coordinate c : ghost.getCells()) {
                 if (Board.inBounds(c)) {
                     g.fill(cellRect(c, cell));
                 }
             }
+            // the ship picture itself, half transparent, bow pointing the chosen way
+            int len = previewType.length();
+            boolean horizontal = previewOrientation == Orientation.HORIZONTAL;
+            Point2D.Double centre = centreOf(previewAnchor.row() + (horizontal ? 0 : (len - 1) / 2.0),
+                    previewAnchor.col() + (horizontal ? (len - 1) / 2.0 : 0), cell);
+            if (!ShipSprites.draw(g, previewType, camo, false, centre.x, centre.y, (len - 0.12) * cell,
+                    cell * 0.86, previewOrientation, previewDirection, 0.6f)) {
+                paintVectorHull(g, ghost, centre.x, centre.y, (len - 0.12) * cell, cell * 0.7, 0.6f, 0);
+            }
             return;
         }
-        if (board != null && board.isTargeted(hover)) {
+        if (board != null && board.isShotRefused(hover)) {
             return;
         }
         // targeting reticle

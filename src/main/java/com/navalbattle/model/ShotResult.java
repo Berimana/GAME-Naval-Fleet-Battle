@@ -4,7 +4,9 @@ package com.navalbattle.model;
 public enum ShotResult {
     MISS,
     HIT,
+    /** Moving fleets only: the shell struck a section of a ship that was already burning (no new damage). */
+    HIT_AGAIN,
     SUNK,
-    /** The cell was already targeted: the shot is refused and the turn is not consumed. */
+    /** Refused shot: the turn is not consumed. */
     ALREADY_TARGETED
 }

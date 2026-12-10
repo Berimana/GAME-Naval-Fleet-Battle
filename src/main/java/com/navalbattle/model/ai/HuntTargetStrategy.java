@@ -27,6 +27,9 @@ public class HuntTargetStrategy extends AbstractAiStrategy {
     private final int parityOffset;
     private final Deque<Coordinate> candidates = new ArrayDeque<>();
     private final List<Coordinate> openHits = new ArrayList<>();
+    /** Moving fleets: how many rounds to keep chasing a wounded ship without causing new damage. */
+    private static final int PATIENCE = 3;
+    private int roundsWithoutDamage;
 
     public HuntTargetStrategy(Random random, boolean useParity) {
         super(random);
@@ -48,7 +51,8 @@ public class HuntTargetStrategy extends AbstractAiStrategy {
                 return c;
             }
         }
-        // 3) Hunt.
+        // 3) Hunt. At any given moment every INTACT ship (length >= 3) covers at least one cell of
+        //    the diagonal pattern, even if it sails. Wounded ships are found through their fires.
         if (useParity) {
             return randomUnknown(c -> Math.floorMod(c.row() + c.col(), 3) == parityOffset);
         }
@@ -82,20 +86,84 @@ public class HuntTargetStrategy extends AbstractAiStrategy {
     public void learn(ShotOutcome outcome) {
         super.learn(outcome);
         if (outcome.result() == ShotResult.HIT) {
+            roundsWithoutDamage = 0;
             Coordinate c = outcome.target();
             openHits.add(c);
-            // push() puts them on top so they are tried before older candidates
-            int[][] dirs = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-            List<Coordinate> neighbours = new ArrayList<>();
-            for (int[] d : dirs) {
-                neighbours.add(c.translate(d[0], d[1]));
-            }
-            java.util.Collections.shuffle(neighbours, random);
-            neighbours.forEach(candidates::push);
+            pushNeighbours(c, false);
+        } else if (outcome.result() == ShotResult.HIT_AGAIN) {
+            // a burning section: the ship is here, but its intact sections are along its lane
+            pushNeighbours(outcome.target(), false);
         } else if (outcome.result() == ShotResult.SUNK) {
-            openHits.clear();
-            candidates.clear();
+            roundsWithoutDamage = 0;
+            openHits.removeAll(outcome.ship().getCells());
+            if (openHits.isEmpty()) {
+                candidates.clear();
+            }
         }
+    }
+
+    /**
+     * After the enemy sails, the wounded ship moved one cell along its lane (or turned around).
+     * Its old position and the cells around it are the best places to look.
+     */
+    @Override
+    public void enemyFleetMoved() {
+        super.enemyFleetMoved();
+        List<Coordinate> lastSeen = new ArrayList<>(openHits);
+        openHits.clear();
+        candidates.clear();
+        // Patience: chasing a ship that keeps slipping away is a waste. After a few rounds
+        // without new damage, forget it and go back to hunting.
+        if (++roundsWithoutDamage > (useParity ? PATIENCE + 2 : PATIENCE)) { // the Admiral is more stubborn
+            return;
+        }
+        lastSeen.forEach(c -> pushNeighbours(c, true));
+        openHits.addAll(lastSeen); // remembered for the next round too
+    }
+
+    /** Fires show exactly where wounded ships are now: target the cells around them. */
+    @Override
+    public void seeFires(List<Coordinate> burningCells) {
+        super.seeFires(burningCells);
+        if (burningCells.isEmpty() || !targetsMove) {
+            return; // static fleets: the classic memory of hits already does the job
+        }
+        roundsWithoutDamage = 0;
+        openHits.clear();
+        candidates.clear();
+        // Fires that touch in a line belong to one ship and show its axis: aim at the ends of the line.
+        java.util.Set<Coordinate> fires = new java.util.HashSet<>(burningCells);
+        java.util.Set<Coordinate> targets = new java.util.LinkedHashSet<>();
+        for (Coordinate f : burningCells) {
+            // only the Admiral reads the ship's axis from the fires; the Captain looks all around
+            boolean horizontal = useParity && (fires.contains(f.translate(0, 1)) || fires.contains(f.translate(0, -1)));
+            boolean vertical = useParity && (fires.contains(f.translate(1, 0)) || fires.contains(f.translate(-1, 0)));
+            if (!vertical) {
+                targets.add(f.translate(0, 1));
+                targets.add(f.translate(0, -1));
+            }
+            if (!horizontal) {
+                targets.add(f.translate(1, 0));
+                targets.add(f.translate(-1, 0));
+            }
+        }
+        List<Coordinate> list = new ArrayList<>(targets);
+        list.removeIf(c -> fires.contains(c) || !isUnknown(c));
+        java.util.Collections.shuffle(list, random);
+        list.forEach(candidates::push);
+    }
+
+    private void pushNeighbours(Coordinate c, boolean includeSelf) {
+        int[][] dirs = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+        List<Coordinate> cells = new ArrayList<>();
+        for (int[] d : dirs) {
+            cells.add(c.translate(d[0], d[1]));
+        }
+        java.util.Collections.shuffle(cells, random);
+        if (includeSelf) {
+            cells.add(c); // pushed last = tried first
+        }
+        cells.forEach(candidates::push); // push() = on top of the stack, tried before older candidates
     }
 
     @Override

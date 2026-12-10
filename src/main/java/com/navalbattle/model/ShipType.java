@@ -25,6 +25,9 @@ public enum ShipType {
     public int length() { return length; }
     public int countPerFleet() { return countPerFleet; }
 
+    /** File name of the top-view picture, e.g. "aircraft_carrier.png" (a plain String: the model stays UI-free). */
+    public String imageFile() { return name().toLowerCase() + ".png"; }
+
     /**
      * Builds the queue of ships a player still has to place.
      * <p>

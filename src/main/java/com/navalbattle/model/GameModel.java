@@ -16,6 +16,7 @@ public class GameModel {
     private final Player[] players = new Player[2];
     private final GameMode mode;
     private final boolean extraShotOnHit;
+    private final boolean movingFleets;
     // LEARNING NOTE: CopyOnWriteArrayList is safe if a listener unsubscribes while we iterate.
     private final List<GameListener> listeners = new CopyOnWriteArrayList<>();
 
@@ -26,6 +27,22 @@ public class GameModel {
     private Player winner;
 
     public GameModel(GameMode mode, Player first, Player second, boolean extraShotOnHit) {
+        this(mode, first, second, extraShotOnHit, false);
+    }
+
+    /**
+     * @param movingFleets if true, every afloat ship sails one cell at the end of each round
+     */
+    public GameModel(GameMode mode, Player first, Player second, boolean extraShotOnHit, boolean movingFleets) {
+        this(mode, first, second, extraShotOnHit, movingFleets, false);
+    }
+
+    /**
+     * @param movingFleets  if true, every afloat ship sails one cell at the end of each round
+     * @param shipsMayTouch if true, ships may be deployed side by side (never overlapping)
+     */
+    public GameModel(GameMode mode, Player first, Player second, boolean extraShotOnHit,
+                     boolean movingFleets, boolean shipsMayTouch) {
         if (first.getFlag() == second.getFlag()) {
             // Rule from the brief: two commanders can never share a flag.
             throw new IllegalArgumentException("Both commanders cannot sail under the same flag!");
@@ -34,6 +51,15 @@ public class GameModel {
         this.players[0] = first;
         this.players[1] = second;
         this.extraShotOnHit = extraShotOnHit;
+        this.movingFleets = movingFleets;
+        for (Player p : players) {
+            p.getBoard().setMovingFleet(movingFleets);
+            p.getBoard().setTouchingAllowed(shipsMayTouch);
+            if (p.isComputer()) {
+                p.getAi().setTargetsMove(movingFleets);
+                p.getAi().setShipsMayTouch(shipsMayTouch);
+            }
+        }
     }
 
     public void addListener(GameListener l) { listeners.add(l); }
@@ -82,11 +108,41 @@ public class GameModel {
         boolean keepTurn = extraShotOnHit && outcome.isHit();
         if (!keepTurn) {
             currentIndex = 1 - currentIndex;
+            if (movingFleets && currentIndex == 0) {
+                sailFleets(); // both commanders have fired: end of the round
+            }
         }
         listeners.forEach(l -> l.turnChanged(getCurrentPlayer()));
         return outcome;
     }
 
+    private void sailFleets() {
+        for (Player p : players) {
+            p.getBoard().moveFleet();
+        }
+        for (Player p : players) {
+            if (p.isComputer()) {
+                p.getAi().enemyFleetMoved(); // its old knowledge is now out of date
+            }
+        }
+        int round = players[0].getBoard().getRound();
+        listeners.forEach(l -> l.fleetsMoved(round));
+    }
+
+    /**
+     * Lets the computer pick its target. It is shown only what a human sees too:
+     * its own past shots and the flames on enemy ships, never the hidden hulls.
+     */
+    public Coordinate chooseComputerTarget() {
+        Player cpu = getCurrentPlayer();
+        if (!cpu.isComputer()) {
+            throw new IllegalStateException("It is a human's turn");
+        }
+        cpu.getAi().seeFires(getOpponent().getBoard().visibleFires());
+        return cpu.getAi().nextShot();
+    }
+
+    public boolean isMovingFleets() { return movingFleets; }
     public Player getCurrentPlayer() { return players[currentIndex]; }
     public Player getOpponent() { return players[1 - currentIndex]; }
     public Player getPlayer(int index) { return players[index]; }

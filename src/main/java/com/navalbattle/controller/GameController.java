@@ -55,7 +55,8 @@ public class GameController implements GameListener {
     /** Everything chosen on the setup screen, kept so "Rematch" can reuse it. */
     private record SetupChoice(GameMode mode, Difficulty difficulty, String name1,
                                com.navalbattle.model.Flag flag1, String name2,
-                               com.navalbattle.model.Flag flag2, boolean extraShot) { }
+                               com.navalbattle.model.Flag flag2, boolean extraShot, boolean movingFleets,
+                               boolean shipsMayTouch) { }
 
     private final MainFrame frame;
     private final SoundEngine sounds;
@@ -103,13 +104,40 @@ public class GameController implements GameListener {
     private void wirePlacement() {
         PlacementPanel p = frame.getPlacementPanel();
         p.getBoardView().setCellListener(new BoardView.CellListener() {
+            /** True between pressing on a placed ship and releasing the button (a drag). */
+            private boolean dragging;
+
             @Override
             public void cellClicked(Coordinate cell, boolean secondaryButton) {
+                boolean onShip = cell != null && builder.getBoard().shipAt(cell) != null;
                 if (secondaryButton) {
-                    builder.rotate();
-                } else if (cell != null && builder.placeAt(cell)) {
+                    if (onShip) {                       // turn a placed ship where it is
+                        if (builder.rotatePlaced(cell)) sounds.play(Sfx.CLICK);
+                        else Toolkit.getDefaultToolkit().beep();
+                    } else {
+                        builder.rotate();               // turn the ship in hand
+                    }
+                } else if (onShip) {
+                    builder.pickUp(cell);               // start dragging a placed ship
+                    dragging = true;
+                } else if (builder.placeAt(builder.anchorFor(cell))) {
                     sounds.play(Sfx.CLICK);
                 } else {
+                    Toolkit.getDefaultToolkit().beep();
+                }
+                refreshPlacement();
+            }
+
+            @Override
+            public void cellReleased(Coordinate cell) {
+                if (!dragging) {
+                    return;
+                }
+                dragging = false;
+                // dropped on the sea: place it there; outside the grid or blocked: it stays in hand
+                if (cell != null && builder.placeAt(builder.anchorFor(cell))) {
+                    sounds.play(Sfx.CLICK);
+                } else if (cell != null) {
                     Toolkit.getDefaultToolkit().beep();
                 }
                 refreshPlacement();
@@ -119,7 +147,14 @@ public class GameController implements GameListener {
             public void cellHovered(Coordinate cell) {
                 updatePreview(cell);
             }
+
+            @Override
+            public void wheelTurned(int notches) {
+                builder.rotate();
+                refreshPlacement();
+            }
         });
+        p.onShipChosen(type -> { builder.select(type); refreshPlacement(); });
         p.getRotateButton().addActionListener(e -> { builder.rotate(); refreshPlacement(); });
         p.getRandomButton().addActionListener(e -> { builder.randomize(random); refreshPlacement(); });
         p.getUndoButton().addActionListener(e -> { builder.undo(); refreshPlacement(); });
@@ -144,6 +179,7 @@ public class GameController implements GameListener {
             }
         });
         frame.getHallOfFameItem().addActionListener(e -> showHallOfFame());
+        frame.getScreenshotItem().addActionListener(e -> saveScreenshot());
         frame.getSoundItem().addActionListener(e -> {
             boolean on = frame.getSoundItem().isSelected();
             sounds.setEnabled(on);
@@ -184,7 +220,8 @@ public class GameController implements GameListener {
         }
         settings.setLastName(n1);
         settings.setLastFlag(s.getFlag1());
-        startGame(new SetupChoice(s.getMode(), s.getDifficulty(), n1, s.getFlag1(), n2, s.getFlag2(), s.isExtraShot()));
+        startGame(new SetupChoice(s.getMode(), s.getDifficulty(), n1, s.getFlag1(), n2, s.getFlag2(),
+                s.isExtraShot(), s.isMovingFleets(), s.isShipsMayTouch()));
     }
 
     private void startGame(SetupChoice choice) {
@@ -194,7 +231,8 @@ public class GameController implements GameListener {
         Player p2 = new Player(choice.name2(), choice.flag2(), Player.Camo.DESERT_BROWN_GRAY,
                 choice.mode() == GameMode.VS_COMPUTER ? choice.difficulty().create(random) : null);
         try {
-            model = new GameModel(choice.mode(), p1, p2, choice.extraShot());
+            model = new GameModel(choice.mode(), p1, p2, choice.extraShot(), choice.movingFleets(),
+                    choice.shipsMayTouch());
         } catch (IllegalArgumentException ex) {
             error(ex.getMessage()); // the model enforces the rules too, the view is just a first line of defence
             return;
@@ -237,8 +275,10 @@ public class GameController implements GameListener {
 
     private void updatePreview(Coordinate hover) {
         ShipType next = builder.nextShip();
-        boolean valid = hover != null && builder.canPlaceAt(hover);
-        frame.getPlacementPanel().getBoardView().setPlacementPreview(next, builder.getOrientation(), valid);
+        Coordinate anchor = builder.anchorFor(hover); // where the ship would really go (snapped inside)
+        boolean valid = builder.canPlaceAt(anchor);
+        frame.getPlacementPanel().getBoardView().setPlacementPreview(next, anchor,
+                builder.getOrientation(), builder.getHeading().direction(), valid);
     }
 
     private void onFleetReady() {
@@ -263,6 +303,9 @@ public class GameController implements GameListener {
         bp.log("Battle stations! " + model.getPlayer(0).getName() + " vs " + model.getPlayer(1).getName(), Theme.ACCENT);
         if (model.isExtraShotOnHit()) {
             bp.log("Rule: a hit earns a bonus shot.", Theme.TEXT_LIGHT);
+        }
+        if (model.isMovingFleets()) {
+            bp.log("Rule: fleets sail one cell after every round. Old markers fade.", Theme.TEXT_LIGHT);
         }
         if (model.getMode() == GameMode.VS_COMPUTER) {
             viewer = model.getPlayer(0);
@@ -328,8 +371,7 @@ public class GameController implements GameListener {
         if (model == null || model.getPhase() != GameModel.Phase.BATTLE || !model.getCurrentPlayer().isComputer()) {
             return;
         }
-        Coordinate target = model.getCurrentPlayer().getAi().nextShot();
-        model.fire(target);
+        model.fire(model.chooseComputerTarget());
     }
 
     private void onHumanFire(Coordinate cell) {
@@ -343,8 +385,17 @@ public class GameController implements GameListener {
         ShotOutcome outcome = model.fire(cell);
         if (outcome.result() == ShotResult.ALREADY_TARGETED) {
             Toolkit.getDefaultToolkit().beep();
-            frame.getBattlePanel().setStatus("You already fired at " + cell.label() + ". Choose another cell.", Theme.BAD_RED);
+            String why = model.isMovingFleets()
+                    ? "You already fired at " + cell.label() + " this round (or it's a wreck)."
+                    : "You already fired at " + cell.label() + ".";
+            frame.getBattlePanel().setStatus(why + " Choose another cell.", Theme.BAD_RED);
         }
+    }
+
+    /** MODEL -> CONTROLLER: the ships sailed. The boards animate by themselves; we just report it. */
+    @Override
+    public void fleetsMoved(int round) {
+        frame.getBattlePanel().log("⚓ Round " + round + " over: both fleets sail on...", new Color(150, 170, 190));
     }
 
     /** MODEL -> CONTROLLER: a shell landed somewhere. */
@@ -367,6 +418,13 @@ public class GameController implements GameListener {
                         + " is burning.", HIT_COLOR);
                 bp.setStatus(shooter == viewer ? "HIT at " + where + "! Something is burning..."
                         : "Your " + outcome.ship().getType().displayName() + " was hit at " + where + "!", HIT_COLOR);
+            }
+            case HIT_AGAIN -> {
+                sounds.play(Sfx.EXPLOSION);
+                bp.log(shooter.getName() + " fires at " + where + ": hits a " + outcome.ship().getType().displayName()
+                        + " that was already burning.", HIT_COLOR);
+                bp.setStatus(shooter == viewer ? "Hit at " + where + ", but that section was already burning."
+                        : "A burning section of your " + outcome.ship().getType().displayName() + " was hit again.", HIT_COLOR);
             }
             case SUNK -> {
                 sounds.play(Sfx.SINK);
@@ -431,18 +489,55 @@ public class GameController implements GameListener {
                 JOptionPane.PLAIN_MESSAGE);
     }
 
+    /**
+     * LEARNING NOTE: any Swing component can paint itself into a BufferedImage,
+     * and ImageIO.write saves that image as a PNG. JFileChooser asks where.
+     */
+    private void saveScreenshot() {
+        java.awt.Container content = frame.getContentPane();
+        java.awt.image.BufferedImage shot = new java.awt.image.BufferedImage(
+                content.getWidth(), content.getHeight(), java.awt.image.BufferedImage.TYPE_INT_RGB);
+        java.awt.Graphics2D g = shot.createGraphics();
+        content.paint(g);
+        g.dispose();
+
+        javax.swing.JFileChooser chooser = new javax.swing.JFileChooser();
+        chooser.setSelectedFile(new java.io.File("naval-battle-"
+                + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                + ".png"));
+        chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("PNG images", "png"));
+        if (chooser.showSaveDialog(frame) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        java.io.File file = chooser.getSelectedFile();
+        if (!file.getName().toLowerCase().endsWith(".png")) {
+            file = new java.io.File(file.getParentFile(), file.getName() + ".png");
+        }
+        try {
+            javax.imageio.ImageIO.write(shot, "png", file);
+        } catch (java.io.IOException ex) {
+            error("Could not save the screenshot:\n" + ex.getMessage());
+        }
+    }
+
     private void showRules() {
         JOptionPane.showMessageDialog(frame, """
                 <html><body style='width:380px'>
                 <h2>How to play</h2>
                 <p>Each commander secretly deploys a fleet on a 10&times;10 grid:<br>
                 1 Aircraft Carrier (5), 2 Battleships (4) and 2 Cruisers (3).
-                Ships may not touch each other.</p>
+                Choose any ship in the harbour list, turn it to any of the 4 headings
+                (R, right-click or mouse wheel) and click to drop it. Drag a placed ship to move it,
+                right-click it to turn it. Unless "Ships may touch" is on, ships need one cell of water around them.</p>
                 <p>Then take turns firing blind at the enemy waters.
                 A white ring is a miss, a flame is a hit.
                 When every unit of a ship is hit, it burns and sinks.</p>
+                <p><b>Moving fleets:</b> after both commanders fire, every ship afloat
+                sails one cell along its row or column and turns around at the edge.
+                Bigger ships have right of way; two ships of the same size that meet both turn around.
+                Damage sails with the ship, so old hit markers fade.</p>
                 <p><b>Sink the whole enemy fleet first to win!</b></p>
-                <p>Shortcuts: R rotate, Ctrl+Z undo, Ctrl+N new game, F1 help.</p>
+                <p>Shortcuts: R rotate, Ctrl+Z undo, Ctrl+N new game, F12 screenshot, F1 help.</p>
                 </body></html>""", "How to play", JOptionPane.INFORMATION_MESSAGE);
     }
 

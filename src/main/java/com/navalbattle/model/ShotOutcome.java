@@ -6,7 +6,8 @@ package com.navalbattle.model;
  */
 public record ShotOutcome(Coordinate target, ShotResult result, Ship ship) {
 
+    /** True if the shell struck a ship (new damage or not). */
     public boolean isHit() {
-        return result == ShotResult.HIT || result == ShotResult.SUNK;
+        return result == ShotResult.HIT || result == ShotResult.HIT_AGAIN || result == ShotResult.SUNK;
     }
 }

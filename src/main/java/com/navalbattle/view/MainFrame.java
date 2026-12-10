@@ -35,6 +35,7 @@ public class MainFrame extends JFrame {
     private final JMenuItem newGameItem = new JMenuItem("New game");
     private final JMenuItem hallOfFameItem = new JMenuItem("Hall of Fame");
     private final JCheckBoxMenuItem soundItem = new JCheckBoxMenuItem("Sound effects", true);
+    private final JMenuItem screenshotItem = new JMenuItem("Save screenshot...");
     private final JMenuItem quitItem = new JMenuItem("Quit");
     private final JMenuItem rulesItem = new JMenuItem("How to play");
     private final JMenuItem aboutItem = new JMenuItem("About");
@@ -62,6 +63,8 @@ public class MainFrame extends JFrame {
         quitItem.setAccelerator(KeyStroke.getKeyStroke("control Q"));
         game.add(newGameItem);
         game.add(hallOfFameItem);
+        screenshotItem.setAccelerator(KeyStroke.getKeyStroke("F12"));
+        game.add(screenshotItem);
         game.addSeparator();
         game.add(soundItem);
         game.addSeparator();
@@ -88,6 +91,7 @@ public class MainFrame extends JFrame {
     public JMenuItem getNewGameItem() { return newGameItem; }
     public JMenuItem getHallOfFameItem() { return hallOfFameItem; }
     public JCheckBoxMenuItem getSoundItem() { return soundItem; }
+    public JMenuItem getScreenshotItem() { return screenshotItem; }
     public JMenuItem getQuitItem() { return quitItem; }
     public JMenuItem getRulesItem() { return rulesItem; }
     public JMenuItem getAboutItem() { return aboutItem; }
