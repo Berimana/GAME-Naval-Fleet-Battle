@@ -1,6 +1,6 @@
 # Naval Fleet Battle (Java Swing, MVC)
 
-A complete, playable "battleship"-style game.
+\*\*A complete, playable "battleship"-style game. **
 Pure Java (17+), no external libraries.
 
 ## Run it
